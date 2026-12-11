@@ -1,0 +1,216 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+
+```{r}
+rm(list = ls())
+```
+
+## Setup functions
+```{r}
+
+set_current_wd <- function(){
+  setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+}
+
+set_current_wd()
+
+restore_libraries <- function(){
+  library(dplyr)
+  library(readr)
+  library(knitr)
+  library(magrittr)
+  library(WDI)
+}
+
+restore_libraries()
+```
+
+
+## Compute/Import mode
+```{r, include=FALSE}
+mode <- menu(
+  choices = c(
+    "Compute mode",
+    "Read mode"
+  ),
+  title = paste0(
+    "Importing raw data via the World Bank API can considerable time and running the Bayesian GAM models requires very large amounts of available memory. \n\n",
+    "Compute mode make the code to execute this tasks available (confirmation will be required).\n",
+    "If results already exist and are available, option 2 is recommended to avoid expensive recomputation.\n\n",
+    "Please select an option (Enter 1 or 2):"
+  )
+)
+```
+
+### Get data
+```{r}
+
+if (mode ==1){
+  import_confirmation <- menu(
+  choices = c(
+    "Import via World Bank API",
+    "Cancel"
+  ),
+  title = paste0(
+    "Are you sure you want to import? n\n",
+    "Please select an option (Enter 1 or 2):"
+  )
+)
+  if (import_confirmation ==1){
+  
+  source("Import_data.R")
+  source(knitr::purl("Dataset preparation.Rmd",
+                   output = tempfile(fileext = ".R"),
+                   quiet = TRUE))
+  }
+}
+
+data<- readRDS("combined_dataset.R")
+```
+
+### Implement LASSO analysis
+```{r}
+source(knitr::purl("Lasso_analysis.Rmd",
+                   output = tempfile(fileext = ".R"),
+                   quiet = TRUE))
+```
+
+Correlation inspection
+```{r}
+# Keep numeric predictors, excluding year, the outcome, and numeric IDs.
+numeric_cols <- names(data)[vapply(data, is.numeric, logical(1))]
+predictors <- setdiff(
+  numeric_cols,
+  c("year", "happiness", "country", "country_id")
+)
+
+# Pearson correlation matrix
+cor_mat <- cor(data[, predictors, drop = FALSE],
+               use = "pairwise.complete.obs")
+
+dim(cor_mat)
+
+# Count correlations strictly above each threshold in the full d × d matrix.
+thresholds <- c(seq(0.2, 0.9, by = 0.1), 0.95)
+pair_cor <- cor_mat[upper.tri(cor_mat)]
+
+count_high <- vapply(
+  thresholds,
+  function(cutoff) sum(pair_cor > cutoff, na.rm = TRUE),
+  integer(1)
+)
+
+cor_counts <- data.frame(
+  threshold = thresholds,
+  count_high = count_high,
+  prop_high = round(count_high / length(pair_cor), 3)
+)
+
+
+
+# Get the pairs of variables with > 0.9 correlation
+idx <- which(upper.tri(cor_mat) & abs(cor_mat) > 0.90, arr.ind = TRUE)
+
+pairs <- data.frame(
+  variable_1 = rownames(cor_mat)[idx[, "row"]],
+  variable_2 = colnames(cor_mat)[idx[, "col"]],
+  correlation = cor_mat[idx]
+)
+
+pairs <- pairs[order(abs(pairs$correlation), decreasing = TRUE), ]
+pairs
+
+```
+
+
+Implement the BMS analysis 
+```{r}
+source(knitr::purl("BMS_analysis.Rmd",
+                   output = tempfile(fileext = ".R"),
+                   quiet = TRUE))
+
+
+```
+
+Implement the Bayesian GAM
+
+```{r}
+rstudioapi::restartSession()
+gc()
+```
+
+```{r}
+if (mode ==1){
+  BGAM_confirmation <- menu(
+  choices = c(
+    "Implement the Bayesian GAM",
+    "Cancel"
+  ),
+  title = paste0(
+    "Are you sure you want to re-compute? n\n",
+    "Please select an option (Enter 1 or 2):"
+  )
+)
+  if (BGAM_confirmation ==1){
+  
+  for (seed in c(1101, 2202, 3303)) {
+  message("Starting chain with seed ", seed)
+
+  status <- system2(
+    file.path(R.home("bin"), "Rscript"),
+    args = c("--vanilla", "Bayesian_GAM_analysis.R", as.character(seed))
+  )
+
+  if (status != 0L) stop("Chain failed for seed ", seed)
+}
+  
+  }
+}
+```
+
+Load all the saved MCMC chain fits
+```{r}
+chain_files <- list.files(pattern = "^chain_.*_draws\\.rds$")
+
+chain_draws <- lapply(chain_files, readRDS)
+names(chain_draws) <- sub("_draws\\.rds$", "", chain_files)
+```
+
+### Assess MCMC convergence
+
+Trace plots
+```{r}
+
+gam_trace <- bind_rows(
+  lapply(chain_draws, function(draws) {
+    # Group spline columns such as gdp.s1 and gdp.s2 together.
+    group_names <- sub("\\.s[0-9]+$", ".nonlinear", colnames(draws))
+    groups <- split(seq_len(ncol(draws)), group_names)
+
+    model_size <- integer(nrow(draws))
+    for (cols in groups) {
+      model_size <- model_size + (rowSums(draws[, cols, drop = FALSE]) > 0)
+    }
+
+    data.frame(
+      draw = seq_len(nrow(draws)),
+      model_size = model_size
+    )
+  }),
+  .id = "chain"
+)
+
+ggplot(gam_trace, aes(draw, model_size, colour = chain)) +
+  geom_line(linewidth = 0.25, show.legend = FALSE) +
+  facet_wrap(~ chain, ncol = 1) +
+  labs(
+    x = "Saved draw after burn-in",
+    y = "Number of included effect groups"
+  ) +
+  theme_minimal()
+```
+
+Rhat and ESS

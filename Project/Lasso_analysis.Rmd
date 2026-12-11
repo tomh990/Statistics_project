@@ -1,0 +1,125 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+Import the data 
+```{r}
+data<- readRDS("combined_dataset.R")
+
+
+```
+
+## LASSO 
+
+```{r}
+# Separate the data
+
+y <- data$happiness
+
+X <- data %>%
+  select(where(is.numeric)) %>%
+  select(-c(happiness)) %>%
+  as.matrix()
+
+```
+
+The issue with using this panel data, is that there is a level of within-country correlation. This means that if some countries have observations on the training set and the validation set, then you can have inflated validation scores because the model is fitted on similar observations. Similarly, there could be within-year correlation, although I expect this to be lower given the breadth of countries. 
+
+The solution is to use some grouping in the cross validation to ensure that groups aren't split across the training and the validation sets. Options for grouping: 1. Country, 2. Country AND Year. 
+
+The issue with grouping on two dimensions- i.e., ensuring there are no common countries or years across the training and the validation set, is that you start leaving more and more rows unused.
+
+Example: Suppose your happiness panel has five countries observed over five years, and you’re tuning LASSO to select among indicators such as GDP per capita, unemployment and life expectancy.
+
+| Country | 2018–2021 | 2022 |
+| --- | --- | --- |
+| Spain | Unused (4 rows) | **Validation (1 row)** |
+| France, Germany, Italy and Portugal | **Training (16 rows)** | Unused (4 rows) |
+
+
+Define a grouping on just the country. 
+```{r}
+set.seed(42)
+countries <- unique(as.character(data$country))
+k <- 10L
+
+country_folds <- sample(rep(seq_len(k), length.out = length(countries)))
+foldid <- country_folds[match(as.character(data$country), countries)]
+```
+
+Implement LASSO and plot results 
+```{r}
+cv_fit <- cv.glmnet(
+  x = X,
+  y = y,
+  alpha = 1,              # Lasso
+  family = "gaussian",
+  type.measure = "mse",
+  foldid = foldid,
+  standardize = TRUE
+)
+
+plot(cv_fit)
+cv_fit$lambda.min
+cv_fit$lambda.1se
+```
+
+
+ Extract coefficients
+```{r}
+
+b <- as.matrix(coef(cv_fit, s = "lambda.min"))
+selected <- rownames(b)[b[, 1] != 0 & rownames(b) != "(Intercept)"]
+selected
+num_lasso_coefs <- length(selected)
+
+
+num_predictors<- dim(X)[2]
+
+```
+
+
+The Lasso model, using its optimal penalty, keeps only `r num_lasso_coefs`, down from `r num_predictors`. One reason for this could be that there are very high pairwise correlations in the predictors and so the information contained in a pair of predictors may be captured by just one. 
+We explore this here. 
+```{r}
+
+# Keep numeric predictors, excluding year, the outcome, and numeric IDs.
+numeric_cols <- names(data)[vapply(data, is.numeric, logical(1))]
+predictors <- setdiff(
+  numeric_cols,
+  c("year", "happiness", "country", "country_id")
+)
+
+# Pearson correlation matrix
+cor_mat <- cor(data[, predictors, drop = FALSE],
+               use = "pairwise.complete.obs")
+
+dim(cor_mat)
+
+# Count correlations strictly above each threshold in the full d × d matrix.
+thresholds <- seq(0.2, 0.9, by = 0.1)
+pair_cor <- cor_mat[upper.tri(cor_mat)]
+
+count_high <- vapply(
+  thresholds,
+  function(cutoff) sum(pair_cor > cutoff, na.rm = TRUE),
+  integer(1)
+)
+
+cor_counts <- data.frame(
+  threshold = thresholds,
+  count_high = count_high,
+  prop_high = round(count_high / length(pair_cor), 2)
+)
+
+cor_counts
+```
+
+The results don't show a huge degree of pairwise correlation. 
+
+The lasso selects a small subset of predictors. 
+
+But we have no idea how certain are we about which predictors belong in the model? 
+
+To quantify this uncertainty, we use Bayesian model selection to estimate the posterior probability that each predictor is included.

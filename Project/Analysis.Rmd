@@ -1,0 +1,377 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+
+Libraries
+```{r}
+library(dplyr)
+library(magrittr)
+library(glmnet)
+library(modelSelection)
+library(ggplot2)
+```
+
+Placeholder for executing the WDI data import, country filtering, and joining to the Happiness data-set  
+```{r}
+
+```
+
+
+Import the data 
+```{r}
+data<- readRDS("combined_dataset.R")
+
+
+```
+
+## LASSO 
+
+```{r}
+# Separate the data
+
+y <- data$happiness
+
+X <- data %>%
+  select(where(is.numeric)) %>%
+  select(-c(happiness)) %>%
+  as.matrix()
+
+```
+
+The issue with using this panel data, is that there is a level of within-country correlation. This means that if some countries have observations on the training set and the validation set, then you can have inflated validation scores because the model is fitted on similar observations. Similarly, there could be within-year correlation, although I expect this to be lower given the breadth of countries. 
+
+The solution is to use some grouping in the cross validation to ensure that groups aren't split across the training and the validation sets. Options for grouping: 1. Country, 2. Country AND Year. 
+
+The issue with grouping on two dimensions- i.e., ensuring there are no common countries or years across the training and the validation set, is that you start leaving more and more rows unused.
+
+Example: Suppose your happiness panel has five countries observed over five years, and you’re tuning LASSO to select among indicators such as GDP per capita, unemployment and life expectancy.
+
+| Country | 2018–2021 | 2022 |
+| --- | --- | --- |
+| Spain | Unused (4 rows) | **Validation (1 row)** |
+| France, Germany, Italy and Portugal | **Training (16 rows)** | Unused (4 rows) |
+
+
+Define a grouping on just the country. 
+```{r}
+set.seed(42)
+countries <- unique(as.character(data$country))
+k <- 10L
+
+country_folds <- sample(rep(seq_len(k), length.out = length(countries)))
+foldid <- country_folds[match(as.character(data$country), countries)]
+```
+
+Implement LASSO and plot results 
+```{r}
+cv_fit <- cv.glmnet(
+  x = X,
+  y = y,
+  alpha = 1,              # Lasso
+  family = "gaussian",
+  type.measure = "mse",
+  foldid = foldid,
+  standardize = TRUE
+)
+
+plot(cv_fit)
+cv_fit$lambda.min
+cv_fit$lambda.1se
+```
+
+
+ Extract coefficients
+```{r}
+
+b <- as.matrix(coef(cv_fit, s = "lambda.min"))
+selected <- rownames(b)[b[, 1] != 0 & rownames(b) != "(Intercept)"]
+selected
+num_lasso_coefs <- length(selected)
+
+
+num_predictors<- dim(X)[2]
+
+```
+
+
+The Lasso model, using its optimal penalty, keeps only `r num_lasso_coefs`, down from `r num_predictors`. One reason for this could be that there are very high pairwise correlations in the predictors and so the information contained in a pair of predictors may be captured by just one. 
+We explore this here. 
+```{r}
+
+# Keep numeric predictors, excluding year, the outcome, and numeric IDs.
+numeric_cols <- names(data)[vapply(data, is.numeric, logical(1))]
+predictors <- setdiff(
+  numeric_cols,
+  c("year", "happiness", "country", "country_id")
+)
+
+# Pearson correlation matrix
+cor_mat <- cor(data[, predictors, drop = FALSE],
+               use = "pairwise.complete.obs")
+
+dim(cor_mat)
+
+# Count correlations strictly above each threshold in the full d × d matrix.
+thresholds <- seq(0.2, 0.9, by = 0.1)
+pair_cor <- cor_mat[upper.tri(cor_mat)]
+
+count_high <- vapply(
+  thresholds,
+  function(cutoff) sum(pair_cor > cutoff, na.rm = TRUE),
+  integer(1)
+)
+
+cor_counts <- data.frame(
+  threshold = thresholds,
+  count_high = count_high,
+  prop_high = round(count_high / length(pair_cor), 2)
+)
+
+cor_counts
+```
+
+The results don't show a huge degree of pairwise correlation. 
+
+The lasso selects a small subset of predictors. 
+
+But we have no idea how certain are we about which predictors belong in the model? 
+
+To quantify this uncertainty, we use Bayesian model selection to estimate the posterior probability that each predictor is included.
+
+
+## Bayesian GAM
+
+Modify the dataset to factor the year variable. This is because we are sure that the year variables have information that we want to include in the model. We also want the year effect to be entirely non-parametric. 7
+```{r}
+data$year_fe <- factor(data$year)
+```
+
+Define predictor sets 
+```{r}
+candidate_predictors <- colnames(X)
+
+# Remove constant columns from the Bayesian model.
+n_unique <- vapply(
+  data[, candidate_predictors, drop = FALSE],
+  function(x) length(unique(x)),
+  integer(1)
+)
+
+candidate_predictors <- candidate_predictors[n_unique > 1L]
+
+# Allow nonlinear deviations for indicators with more than 6 distinct values. We don't allow non-linear effects in the year variable. 
+smooth_predictors <- setdiff(names(n_unique)[n_unique > 6L], "year")
+```
+
+
+
+Create formulas for the model predictors and for the smooth terms
+```{r}
+main_formula <- reformulate(
+  c(candidate_predictors, "year_fe"),
+  response = "happiness"
+)
+
+smooth_terms <- reformulate(smooth_predictors)
+
+# Expand the the year factor variable 
+main_design <- model.matrix(main_formula, data = data)
+
+# Identify all dummy columns generated by the year_fe term.
+term_labels <- attr(terms(main_formula), "term.labels")
+year_term <- match("year_fe", term_labels)
+year_cols <- which(attr(main_design, "assign") == year_term)
+
+```
+
+Before we try the Bayesian GAM, we check whether each variable can be passed into the procedure. In particular we try, for each xj, whether the following quantity (XjtXj)^-1 can be computed, where Xj is the nx2 matrix of a column of 1s and the column vector xj. 
+```{r}
+fails_spline_check <- function(x) {
+  Lj <- cbind(1, x)
+  inherits(try(solve(crossprod(Lj)), silent = TRUE), "try-error") # Thi
+}
+
+bad_smooths <- smooth_predictors[
+  vapply(data[, smooth_predictors, drop = FALSE],
+         fails_spline_check, logical(1))
+]
+
+bad_smooths
+
+# We see that population size doesn't work in this procedure. A possible explanation for this is that because population is on such a large sclae, the matrix is numerically unstable. We shrink the scale of the variable by standardising it. 
+
+gam_data <- data %>%
+  mutate(population_size = as.numeric(scale(population_size)))
+
+fails_spline_check <- function(x) {
+  Lj <- cbind(1, x)
+  inherits(try(solve(crossprod(Lj)), silent = TRUE), "try-error")
+}
+
+bad_smooths2 <- smooth_predictors[
+  vapply(gam_data[, smooth_predictors, drop = FALSE],
+         fails_spline_check, logical(1))
+]
+
+bad_smooths2
+
+# We see there are no fails now. 
+```
+```{r}
+
+seeds <- c(1101, 2202, 3303)
+fits <- vector("list", length(seeds))
+names(fits) <- paste0("chain", seq_along(seeds))
+
+for (i in seq_along(seeds)) {
+  set.seed(seeds[i])
+
+  fits[[i]] <- modelSelection::modelSelection(
+    main_formula,
+    data = gam_data,
+    includevars = year_cols,
+    family = "normal",
+    enumerate = FALSE,
+    niter = 8000,
+    burnin = 200,
+    XtXprecomp = FALSE,
+    thinning = 1
+  )
+}
+```
+
+Plot model traces
+```{r}
+
+trace_data <- bind_rows(
+  lapply(fits, function(fit) {
+    draws <- fit$postSample
+
+    data.frame(
+      draw = seq_len(nrow(draws)),
+      model_size = rowSums(draws)
+    )
+  }),
+  .id = "chain"
+)
+
+ggplot(trace_data, aes(x = draw, y = model_size, colour = chain)) +
+  geom_line(linewidth = 0.3, show.legend = FALSE) +
+  facet_wrap(~ chain, ncol = 1) +
+  labs(
+    x = "Saved draw after burn-in",
+    y = "Number of included terms"
+  ) +
+  theme_minimal()
+```
+
+Compare PIPs across each chain
+```{r}
+pips <- sapply(fits, function(fit) fit$margpp)
+rownames(pips) <- colnames(fits[[1]]$postSample)
+
+pip_check <- data.frame(
+  predictor = rownames(pips),
+  pips,
+  mean_pip = rowMeans(pips),
+  chain_spread = apply(pips, 1, function(p) max(p) - min(p)),
+  row.names = NULL
+)
+
+# Show the predictors with the greatest disagreement across chains
+head(pip_check[order(-pip_check$chain_spread), ], 10)
+```
+
+
+```{r}
+eligible <- all.vars(smooth_terms)
+
+ranked <- subset(pip_check, predictor %in% eligible)
+ranked <- ranked[order(-ranked$mean_pip), ]
+
+shortlist <- head(ranked, 15)
+shortlist  # Shows the selected predictors and their PIPs across chains
+
+smooth_terms_short <- reformulate(shortlist$predictor)
+```
+
+```{r}
+bma_by_chain <- lapply(fits, coef) ## investigate further 
+
+bma_by_chain$chain1
+bma_by_chain$chain2
+bma_by_chain$chain3
+```
+
+
+
+```{r}
+seeds <- c(1101)
+
+for (s in seeds){
+
+set.seed(s)
+
+ fit <- modelSelection::modelSelection(
+    main_formula,
+    data = gam_data,
+    includevars = year_cols,
+    smoothterms = smooth_terms_short,
+    family = "normal",
+    nknots = 6,
+    enumerate = FALSE,
+    niter = 50000,
+    burnin = 3000,
+    XtXprecomp = FALSE,
+    thinning = 1
+  )
+
+
+saveRDS(fit$postSample, paste0("chain_",as.character(s),"_draws.rds"))
+rm(fit)
+gc()
+print(paste("Finished chain with seed", s))
+}
+```
+
+Load all the saved MCMC chain fits
+```{r}
+chain_files <- list.files(pattern = "^chain_.*_draws\\.rds$")
+
+chain_draws <- lapply(chain_files, readRDS)
+names(chain_draws) <- sub("_draws\\.rds$", "", chain_files)
+```
+
+```{r}
+
+gam_trace <- bind_rows(
+  lapply(chain_draws, function(draws) {
+    # Group spline columns such as gdp.s1 and gdp.s2 together.
+    group_names <- sub("\\.s[0-9]+$", ".nonlinear", colnames(draws))
+    groups <- split(seq_len(ncol(draws)), group_names)
+
+    model_size <- integer(nrow(draws))
+    for (cols in groups) {
+      model_size <- model_size + (rowSums(draws[, cols, drop = FALSE]) > 0)
+    }
+
+    data.frame(
+      draw = seq_len(nrow(draws)),
+      model_size = model_size
+    )
+  }),
+  .id = "chain"
+)
+
+ggplot(gam_trace, aes(draw, model_size, colour = chain)) +
+  geom_line(linewidth = 0.25, show.legend = FALSE) +
+  facet_wrap(~ chain, ncol = 1) +
+  labs(
+    x = "Saved draw after burn-in",
+    y = "Number of included effect groups"
+  ) +
+  theme_minimal()
+```
+

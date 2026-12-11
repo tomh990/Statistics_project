@@ -1,0 +1,228 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+
+Libraries 
+```{r}
+library(dplyr)
+library(magrittr)
+library(WDI)
+```
+
+```{r}
+my_indicators <- c(
+  # Income and economic conditions
+  gdp_per_capita                       = "NY.GDP.PCAP.PP.KD",
+  gdp_per_capita_growth                = "NY.GDP.PCAP.KD.ZG",
+  inflation                            = "FP.CPI.TOTL.ZG",
+  gdp_deflator_inflation               = "NY.GDP.DEFL.KD.ZG",
+  terms_of_trade                       = "TT.PRI.MRCH.XD.WD",
+  merchandise_export_volume            = "TX.QTY.MRCH.XD.WD",
+  trade_share_gdp                      = "NE.TRD.GNFS.ZS",
+  current_account_share_gdp            = "BN.CAB.XOKA.GD.ZS",
+  fdi_inflows_share_gdp                = "BX.KLT.DINV.WD.GD.ZS",
+  remittances_share_gdp                = "BX.TRF.PWKR.DT.GD.ZS",
+  household_consumption_share_gdp      = "NE.CON.PRVT.ZS",
+  government_consumption_share_gdp     = "NE.CON.GOVT.ZS",
+  gross_capital_formation_share_gdp    = "NE.GDI.TOTL.ZS",
+  agriculture_value_added_share        = "NV.AGR.TOTL.ZS",
+  industry_value_added_share           = "NV.IND.TOTL.ZS",
+  services_value_added_growth          = "NV.SRV.TOTL.KD.ZG",
+  gni_per_capita_ppp_current           = "NY.GNP.PCAP.PP.CD",
+  trade_in_services_share_gdp          = "BG.GSR.NFSV.GD.ZS",
+  industry_value_added_growth          = "NV.IND.TOTL.KD.ZG",
+  manufacturing_value_added_share      = "NV.IND.MANF.ZS",
+  travel_share_of_service_exports      = "BX.GSR.TRVL.ZS",
+  
+  # Labour market
+  unemployment                         = "SL.UEM.TOTL.ZS",
+  youth_unemployment                   = "SL.UEM.1524.ZS",
+  female_unemployment                  = "SL.UEM.TOTL.FE.ZS",
+  youth_neet_share                     = "SL.UEM.NEET.ME.ZS",
+  labour_force_participation           = "SL.TLF.CACT.ZS",
+  female_to_male_labour_participation  = "SL.TLF.CACT.FM.ZS",
+  vulnerable_employment                = "SL.EMP.VULN.ZS",
+  wage_and_salaried_employment         = "SL.EMP.WORK.ZS",
+  agricultural_employment              = "SL.AGR.EMPL.ZS",
+  services_employment                  = "SL.SRV.EMPL.ZS",
+  female_services_employment           = "SL.SRV.EMPL.FE.ZS",
+  youth_labour_participation           = "SL.TLF.ACTI.1524.ZS",
+  gdp_per_person_employed              = "SL.GDP.PCAP.EM.KD",
+  female_contributing_family_workers_share = "SL.FAM.WORK.FE.ZS",
+  
+  # Institutions, representation and displacement
+  political_stability                  = "GOV_WGI_PV_EST",
+  voice_and_accountability             = "GOV_WGI_VA_EST",
+  government_effectiveness             = "GOV_WGI_GE_EST",
+  regulatory_quality                   = "GOV_WGI_RQ_EST",
+  rule_of_law                          = "GOV_WGI_RL_EST",
+  corruption                           = "GOV_WGI_CC_EST",
+  women_in_parliament_share            = "SG.GEN.PARL.ZS",
+  refugees_by_country_of_origin        = "SM.POP.RHCR.EO",
+  asylum_seekers_by_country_of_origin  = "SM.POP.ASYS.EO",
+  
+  # Demography
+  population_size                      = "SP.POP.TOTL",
+  population_growth                    = "SP.POP.GROW",
+  population_density                   = "EN.POP.DNST",
+  urban_population                     = "SP.URB.TOTL.IN.ZS",
+  urban_population_growth              = "SP.URB.GROW",
+  net_migration                        = "SM.POP.NETM",
+  fertility_rate                       = "SP.DYN.TFRT.IN",
+  adolescent_fertility                 = "SP.ADO.TFRT",
+  population_under_15_share            = "SP.POP.0014.TO.ZS",
+  population_65_plus_share             = "SP.POP.65UP.TO.ZS",
+  female_population_share              = "SP.POP.TOTL.FE.ZS",
+  sex_ratio_at_birth                   = "SP.POP.BRTH.MF",
+  crude_birth_rate                     = "SP.DYN.CBRT.IN",
+  crude_death_rate                     = "SP.DYN.CDRT.IN",
+  rural_population_growth              = "SP.RUR.TOTL.ZG",
+  
+  # Health
+  life_expectancy                      = "SP.DYN.LE00.IN",
+  infant_mortality                     = "SP.DYN.IMRT.IN",
+  adult_male_mortality                 = "SP.DYN.AMRT.MA",
+  adult_female_mortality               = "SP.DYN.AMRT.FE",
+  mortality_ages_15_to_19              = "SH.DYN.1519",
+  mortality_ages_20_to_24              = "SH.DYN.2024",
+  tuberculosis_incidence               = "SH.TBS.INCD",
+  tuberculosis_case_detection          = "SH.TBS.DTEC.ZS",
+  dpt_immunisation                     = "SH.IMM.IDPT",
+  measles_immunisation                 = "SH.IMM.MEAS",
+  female_survival_to_65                = "SP.DYN.TO65.FE.ZS",
+  male_survival_to_65                  = "SP.DYN.TO65.MA.ZS",
+  
+  # Education and basic services
+  compulsory_education_years           = "SE.COM.DURS",
+  preprimary_education_years           = "SE.PRE.DURS",
+  secondary_education_years            = "SE.SEC.DURS",
+  primary_school_starting_age          = "SE.PRM.AGES",
+  internet_users                       = "IT.NET.USER.ZS",
+  mobile_subscriptions_per_100         = "IT.CEL.SETS.P2",
+  fixed_broadband_per_100              = "IT.NET.BBND.P2",
+  secure_internet_servers_per_million  = "IT.NET.SECR.P6",
+  basic_drinking_water_access          = "SH.H2O.BASW.ZS",
+  electricity_access                   = "EG.ELC.ACCS.ZS",
+  basic_sanitation_access              = "SH.STA.BASS.ZS",
+  primary_education_years              = "SE.PRM.DURS",
+  fixed_telephone_subscriptions_per_100 = "IT.MLT.MAIN.P2",
+  
+  # Environment, food systems and infrastructure
+  forest_area_share                    = "AG.LND.FRST.ZS",
+  agricultural_land_share              = "AG.LND.AGRI.ZS",
+  arable_land_per_person               = "AG.LND.ARBL.HA.PC",
+  food_production_index                = "AG.PRD.FOOD.XD",
+  cereal_yield                         = "AG.YLD.CREL.KG",
+  livestock_production_index           = "AG.PRD.LVSK.XD",
+  aquaculture_production               = "ER.FSH.AQUA.MT",
+  co2_emissions_per_capita             = "EN.GHG.CO2.PC.CE.AR5",
+  methane_emissions_from_waste         = "EN.GHG.CH4.WA.MT.CE.AR5",
+  fertiliser_use_per_hectare           = "AG.CON.FERT.ZS",
+  clean_cooking_access                 = "EG.CFT.ACCS.ZS",
+  rural_electricity_access             = "EG.ELC.ACCS.RU.ZS",
+  open_defecation_share                = "SH.STA.ODFC.ZS",
+  rural_clean_cooking_access           = "EG.CFT.ACCS.RU.ZS",
+  permanent_cropland_share             = "AG.LND.CROP.ZS",
+  transport_co2_emissions              = "EN.GHG.CO2.TR.MT.CE.AR5"
+)
+
+```
+
+
+```{r}
+raw_data <- readRDS("raw_dataset.R")
+
+raw_data_filtered <- raw_data %>% filter(!is.na(income)) %>% filter(!(income == "Aggregates"))
+
+raw_data_not_low <- raw_data_filtered #%>% filter(!(income=="Low income" | income == "Lower middle income")) 
+
+# Drop unneeded variables
+raw_data_not_low2 <- raw_data_not_low %>% select(-c(iso2c, capital, lending)) # Unclear how Lending is coded
+```
+
+## Initial missing investigation
+```{r}
+missing_prop <- sapply(raw_data_not_low2, function(x) mean(is.na(x)))
+
+missing_prop_sorted <- sort(missing_prop)
+
+#print(missing_prop_sorted)
+```
+
+For every country, how many are missing?
+```{r}
+metadata_cols <- c(
+  "iso3c", "iso2c", "country", "year", "region", "income",
+  "capital", "latitude", "longitude", "lending", "status", "lastupdated"
+)
+
+indicator_cols <- raw_data_not_low2 %>%
+  select(-any_of(metadata_cols)) %>%
+  names()
+
+expected <- n_distinct(raw_data$year, na.rm = TRUE) * length(indicator_cols)
+
+missing_per_countries <- raw_data_not_low2 %>%
+  filter(!is.na(year)) %>%
+  group_by(iso3c, country) %>%
+  summarise(
+    n_missing = expected - sum(!is.na(pick(all_of(indicator_cols)))),
+    perc_missing = round(100 * n_missing / expected, 2),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(n_missing))
+
+```
+
+Dropping countries with high missing rates 
+```{r}
+low_missing_countries <- missing_per_countries %>%
+  filter(perc_missing < 25) %>% pull(country)
+
+low_missing_df <- raw_data_not_low2 %>% 
+  filter(country %in% low_missing_countries)
+```
+
+Check missing values now
+```{r}
+missing_prop2 <- sapply(low_missing_df, function(x) mean(is.na(x)))
+
+missing_prop_sorted2 <- sort(missing_prop2)
+
+#print(missing_prop_sorted2)
+```
+
+
+### Imputation
+```{r}
+imputation_formula <- reformulate(
+  c("income", "year"),
+  response = paste(names(my_indicators), collapse = " + ")
+)
+
+data_imputed <- simputation::impute_median(
+  low_missing_df,
+  imputation_formula
+)
+```
+
+## Join to happiness data
+```{r}
+happiness <- read_csv("happiness-cantril-ladder.csv")
+
+combined_df <- happiness %>% inner_join(data_imputed, by = c("Entity" = "country", "Year" = "year"))
+```
+
+```{r}
+countries_happiness <- happiness %>%  distinct(Entity)
+countries_wb <- data_imputed %>% distinct(country)
+
+countries_combined <- combined_df %>% distinct(Entity)
+
+combined_df %<>% rename(country= Entity, happiness = `Self-reported life satisfaction`, year = Year)
+
+saveRDS(combined_df, "combined_dataset.R")
+```
+
