@@ -1,0 +1,322 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+
+```{r}
+rm(list = ls())
+```
+
+## Setup functions
+```{r}
+
+set_current_wd <- function(){
+  setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+}
+
+set_current_wd()
+
+restore_libraries <- function(){
+  library(dplyr)
+  library(readr)
+  library(knitr)
+  library(magrittr)
+  library(WDI)
+  library(mgcv)
+  library(lme4)
+}
+
+restore_libraries()
+```
+
+
+## Compute/Import mode
+```{r, include=FALSE}
+mode <- menu(
+  choices = c(
+    "Compute mode",
+    "Read mode"
+  ),
+  title = paste0(
+    "Importing raw data via the World Bank API can take considerable time and running the Bayesian GAM models requires very large amounts of available memory. \n\n",
+    "Compute mode make the code to execute this tasks available (confirmation will be required).\n",
+    "If results already exist and are available, option 2 is recommended to avoid expensive recomputation.\n\n",
+    "Please select an option (Enter 1 or 2):"
+  )
+)
+```
+
+## 1. Data import and cleaning 
+
+### 1.1 Get data
+```{r}
+
+if (mode ==1){
+  import_confirmation <- menu(
+  choices = c(
+    "Import via World Bank API",
+    "Cancel"
+  ),
+  title = paste0(
+    "Are you sure you want to import? n\n",
+    "Please select an option (Enter 1 or 2):"
+  )
+)
+  if (import_confirmation ==1){
+  
+  source("Import_data.R")
+  
+  }
+}
+
+raw_data<- readRDS("raw_dataset2.R")
+```
+### 2. Data cleaning 
+
+### 2.1 Filtering and column removal 
+```{r}
+raw_data_filtered <- raw_data %>% filter(!is.na(income)) %>% filter(!(income == "Aggregates")) %>% select(-c(iso2c, capital, lending))
+
+```
+
+### 2.2.1 Correlations between predictors
+```{r}
+
+# Keep numeric predictors, excluding year, the outcome, and numeric IDs.
+numeric_cols <- names(raw_data_filtered)[vapply(raw_data_filtered, is.numeric, logical(1))]
+predictors <- setdiff(
+  numeric_cols,
+  c("year", "happiness", "country", "country_id")
+)
+
+# Pearson correlation matrix
+cor_mat <- cor(raw_data_filtered[, predictors, drop = FALSE],
+               use = "pairwise.complete.obs",
+               method = "spearman")
+
+dim(cor_mat)
+
+# Count correlations strictly above each threshold in the full d × d matrix.
+thresholds <- seq(0.2, 0.9, by = 0.1)
+pair_cor <- cor_mat[upper.tri(cor_mat)]
+
+count_high <- vapply(
+  thresholds,
+  function(cutoff) sum(abs(pair_cor) > cutoff, na.rm = TRUE),
+  integer(1)
+)
+
+cor_counts <- data.frame(
+  threshold = thresholds,
+  count_high = count_high,
+  prop_high = round(count_high / length(pair_cor), 2)
+)
+
+cor_counts
+```
+## 2.2.2 Dropping/transforming duplicative variables 
+```{r}
+vars_to_drop <- c(
+  "gni_per_capita_ppp_current",
+  "gdp_per_person_employed",
+  "gdp_deflator_inflation",
+  "female_survival_to_65",
+  "male_survival_to_65",
+  "adult_male_mortality",
+  "adult_female_mortality",
+  "crude_birth_rate",
+  "population_under_15_share",
+  "wage_and_salaried_employment",
+  "female_services_employment",
+  "female_unemployment",
+  "clean_cooking_access",
+  "rural_clean_cooking_access",
+  "urban_population_growth",
+  "urban_population"
+)
+
+manipulated_df <- raw_data_filtered %>%
+  select(-all_of(vars_to_drop))
+```
+
+
+## 2.3 Missing values 
+For every country, how many are values are missing?
+```{r}
+metadata_cols <- c(
+  "iso3c", "iso2c", "country", "year", "region", "income",
+  "capital", "latitude", "longitude", "lending", "status", "lastupdated"
+)
+
+indicator_cols <- manipulated_df %>%
+  select(-any_of(metadata_cols)) %>%
+  names()
+
+expected <- n_distinct(raw_data$year, na.rm = TRUE) * length(indicator_cols)
+
+missing_per_countries <- manipulated_df %>%
+  filter(!is.na(year)) %>%
+  group_by(iso3c, country) %>%
+  summarise(
+    n_missing = expected - sum(!is.na(pick(all_of(indicator_cols)))),
+    perc_missing = round(100 * n_missing / expected, 2),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(n_missing))
+
+```
+
+Dropping countries with high missing rates 
+```{r}
+low_missing_countries <- missing_per_countries %>%
+  filter(perc_missing < 25) %>% pull(country)
+
+low_missing_df <- manipulated_df %>% 
+  filter(country %in% low_missing_countries)
+```
+
+Impute missing values with the median value from that income group in that year
+```{r}
+
+imputation_formula <- reformulate(
+  c("income", "year"),
+  response = paste(indicator_cols, collapse = " + ")
+)
+
+data_imputed <- simputation::impute_median(
+  low_missing_df,
+  imputation_formula
+)
+```
+
+## 2.4 Join to the happiness data 
+
+```{r}
+happiness <- read_csv("happiness-cantril-ladder.csv", show_col_types = FALSE)
+
+combined_df <- happiness %>% inner_join(data_imputed, by = c("Entity" = "country", "Year" = "year"))
+```
+
+Rename columns of joined dataset
+```{r}
+countries_happiness <- happiness %>%  distinct(Entity)
+countries_wb <- data_imputed %>% distinct(country)
+
+countries_combined <- combined_df %>% distinct(Entity)
+
+combined_df %<>% rename(country= Entity, happiness = `Self-reported life satisfaction`, year = Year)
+
+saveRDS(combined_df, "combined_dataset.R")
+```
+
+### 3. Lasso analysis
+```{r}
+# Separate the data
+
+y <- combined_df$happiness
+
+X <- combined_df %>%
+  select(where(is.numeric)) %>%
+  select(-c(happiness)) %>%
+  as.matrix()
+
+```
+
+The issue with using this panel data, is that there is a level of within-country correlation. This means that if some countries have observations on the training set and the validation set, then you can have inflated validation scores because the model is fitted on similar observations. Similarly, there could be within-year correlation, although I expect this to be lower given the breadth of countries. 
+
+The solution is to use some grouping in the cross validation to ensure that groups aren't split across the training and the validation sets. 
+
+Define a grouping on just the country. 
+```{r}
+set.seed(42)
+countries <- unique(as.character(combined_df$country))
+k <- 10L
+
+country_folds <- sample(rep(seq_len(k), length.out = length(countries)))
+foldid <- country_folds[match(as.character(combined_df$country), countries)]
+```
+
+Implement LASSO and plot results 
+```{r}
+cv_fit <- cv.glmnet(
+  x = X,
+  y = y,
+  alpha = 1,              # Lasso
+  family = "gaussian",
+  type.measure = "mse",
+  foldid = foldid,
+  standardize = TRUE
+)
+
+plot(cv_fit)
+cv_fit$lambda.min
+cv_fit$lambda.1se
+```
+
+Extract coefficients
+```{r}
+
+b <- as.matrix(coef(cv_fit, s = "lambda.min"))
+selected <- rownames(b)[b[, 1] != 0 & rownames(b) != "(Intercept)"]
+selected
+num_lasso_coefs <- length(selected)
+
+
+num_predictors<- dim(X)[2]
+
+```
+
+The Lasso model, using its optimal penalty, keeps only `r num_lasso_coefs`, down from `r num_predictors`. 
+
+### 4. Generalised additive models
+
+All three models use the same country-year observations and year fixed effects. The broad model uses the WDI indicator names to keep country and source metadata out of the model.
+
+```{r}
+
+economic_controls <- c("unemployment", "inflation", "gdp_per_capita_growth")
+broad_controls <- setdiff(
+  intersect(names(indicator_cols), names(combined_df)),
+  "gdp_per_capita"
+)
+gam_columns <- unique(c(
+  "happiness", "year", "gdp_per_capita", economic_controls, broad_controls
+))
+
+gam_data <- combined_df %>%
+  select(all_of(gam_columns)) %>%
+  filter(gdp_per_capita > 0) %>%
+  mutate(log_gdp = log(gdp_per_capita))
+
+
+
+fit_gam <- function(controls) {
+  n_values <- vapply(gam_data[controls], n_distinct, integer(1))
+  smooths <- sprintf("s(%s, k = 5)", controls[n_values >= 5L])
+  linear <- controls[n_values > 1L & n_values < 5L]
+
+  mgcv::gam(
+    reformulate(c("s(log_gdp, k = 5)", "factor(year)", smooths, linear),
+                response = "happiness"),
+    data = gam_data,
+    method = "REML",
+    select = TRUE
+  )
+}
+
+gam_gdp <- fit_gam(character(0))
+gam_econ <- fit_gam(economic_controls)
+
+system.time(
+gam_all <- fit_gam(union(economic_controls, broad_controls)))
+
+nrow(gam_data)
+```
+
+```{r}
+plot(gam_gdp,  select = 1, shade = TRUE, main = "GDP + year")
+plot(gam_econ, select = 1, shade = TRUE, main = "Economic controls")
+plot(gam_all,  select = 1, shade = TRUE, main = "All controls")
+```
+
