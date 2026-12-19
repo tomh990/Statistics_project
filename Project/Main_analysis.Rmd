@@ -31,17 +31,17 @@ restore_libraries()
 ```
 
 
-## Compute/Import mode
+## Import/Read mode
 ```{r, include=FALSE}
 mode <- menu(
   choices = c(
-    "Compute mode",
+    "Import mode",
     "Read mode"
   ),
   title = paste0(
-    "Importing raw data via the World Bank API can take considerable time and running the Bayesian GAM models requires very large amounts of available memory. \n\n",
-    "Compute mode make the code to execute this tasks available (confirmation will be required).\n",
-    "If results already exist and are available, option 2 is recommended to avoid expensive recomputation.\n\n",
+    "Importing raw data via the World Bank API can take considerable time and the API is unreliable, meaning re-importing the data may fail for some variables. \n\n",
+    "Import mode make the code to execute this task available (confirmation will be required).\n",
+    "If data already exist and are available, option 2 is recommended to avoid time-intensive re-importing.\n\n",
     "Please select an option (Enter 1 or 2):"
   )
 )
@@ -195,7 +195,7 @@ data_imputed <- simputation::impute_median(
 ```{r}
 happiness <- read_csv("happiness-cantril-ladder.csv", show_col_types = FALSE)
 
-combined_df <- happiness %>% inner_join(data_imputed, by = c("Entity" = "country", "Year" = "year"))
+combined_df <- happiness %>% inner_join(data_imputed, by = c("Code" = "iso3c", "Year" = "year"))
 ```
 
 Rename columns of joined dataset
@@ -205,7 +205,7 @@ countries_wb <- data_imputed %>% distinct(country)
 
 countries_combined <- combined_df %>% distinct(Entity)
 
-combined_df %<>% rename(country= Entity, happiness = `Self-reported life satisfaction`, year = Year)
+combined_df %<>% rename(happiness = `Self-reported life satisfaction`, year = Year, iso3c = Code) %>% select(-Entity) %>% relocate(country)
 
 saveRDS(combined_df, "combined_dataset.R")
 ```
@@ -271,52 +271,156 @@ The Lasso model, using its optimal penalty, keeps only `r num_lasso_coefs`, down
 
 ### 4. Generalised additive models
 
-All three models use the same country-year observations and year fixed effects. The broad model uses the WDI indicator names to keep country and source metadata out of the model.
+All three models use the same country-year observations and year fixed effects. 
 
+Designate controls and columns for the GAM
 ```{r}
 
-economic_controls <- c("unemployment", "inflation", "gdp_per_capita_growth")
-broad_controls <- setdiff(
-  intersect(names(indicator_cols), names(combined_df)),
+controls <- setdiff(
+  intersect(indicator_cols, names(combined_df)),
   "gdp_per_capita"
 )
-gam_columns <- unique(c(
-  "happiness", "year", "gdp_per_capita", economic_controls, broad_controls
-))
+gam_columns <- unique(c("happiness", "year", "gdp_per_capita", controls))
 
 gam_data <- combined_df %>%
   select(all_of(gam_columns)) %>%
-  filter(gdp_per_capita > 0) %>%
+  filter(if_all(everything(), is.finite), gdp_per_capita > 0) %>%
   mutate(log_gdp = log(gdp_per_capita))
-
-
-
-fit_gam <- function(controls) {
-  n_values <- vapply(gam_data[controls], n_distinct, integer(1))
-  smooths <- sprintf("s(%s, k = 5)", controls[n_values >= 5L])
-  linear <- controls[n_values > 1L & n_values < 5L]
-
-  mgcv::gam(
-    reformulate(c("s(log_gdp, k = 5)", "factor(year)", smooths, linear),
-                response = "happiness"),
-    data = gam_data,
-    method = "REML",
-    select = TRUE
-  )
-}
-
-gam_gdp <- fit_gam(character(0))
-gam_econ <- fit_gam(economic_controls)
-
-system.time(
-gam_all <- fit_gam(union(economic_controls, broad_controls)))
-
-nrow(gam_data)
 ```
 
+
+Fit the GAM
 ```{r}
-plot(gam_gdp,  select = 1, shade = TRUE, main = "GDP + year")
-plot(gam_econ, select = 1, shade = TRUE, main = "Economic controls")
-plot(gam_all,  select = 1, shade = TRUE, main = "All controls")
+# 1. GDP smooth + year fixed effects
+gam_gdp <- gam(
+  happiness ~ s(log_gdp, k = 5) + factor(year),
+  data = gam_data,
+  method = "REML",
+  select = TRUE
+)
+
+# 2. GDP smooth + year fixed effects + linear controls
+gam_all <- gam(
+  reformulate(
+    c("s(log_gdp, k = 5)", "factor(year)", controls),
+    response = "happiness"
+  ),
+  data = gam_data,
+  method = "REML",
+  select = TRUE
+)
+```
+
+Plot the relationships 
+```{r}
+gdp_grid <- gam_data[rep(1L, 200), , drop = FALSE]
+
+gdp_grid$log_gdp <- seq(
+  min(gam_data$log_gdp),
+  max(gam_data$log_gdp),
+  length.out = nrow(gdp_grid)
+)
+
+models <- list(
+  "GDP + year" = gam_gdp,
+  "GDP + year + controls" = gam_all
+)
+
+curves <- do.call(rbind, lapply(names(models), function(label) {
+  p <- predict(
+    models[[label]], newdata = gdp_grid, type = "terms",
+    terms = "s(log_gdp)", se.fit = TRUE
+  )
+
+  data.frame(
+    gdp = exp(gdp_grid$log_gdp),
+    effect = drop(p$fit),
+    se = drop(p$se.fit),
+    model = label
+  )
+}))
+
+colours <- c("GDP + year" = "#C46228", "GDP + year + controls" = "#147D78")
+
+income_medians <- combined_df %>%
+  filter(
+    year == 2024,
+    if_all(all_of(gam_columns), is.finite),
+    gdp_per_capita > 0,
+    !is.na(income)
+  ) %>%
+  group_by(income) %>%
+  summarise(median_gdp = median(gdp_per_capita), .groups = "drop")
+
+ggplot(curves, aes(gdp, effect, colour = model, fill = model)) +
+  geom_hline(yintercept = 0, colour = "black", linetype = "dashed") +
+  geom_ribbon(
+    aes(ymin = effect - 1.96 * se, ymax = effect + 1.96 * se),
+    alpha = 0.12, colour = NA
+  ) +
+  geom_line(linewidth = 1) +
+  geom_rug(
+    data = gam_data, aes(x = gdp_per_capita),
+    inherit.aes = FALSE, sides = "b", alpha = 0.10
+  ) +
+  scale_x_log10(labels = scales::label_dollar()) +
+  scale_colour_manual(values = colours) +
+  scale_fill_manual(values = colours) +
+  labs(
+    x = "Real GDP per capita (PPP, log scale)",
+    y = "GDP contribution (happiness points)",
+    colour = NULL, fill = NULL
+  ) +
+  geom_vline(
+    data = income_medians,
+    aes(xintercept = median_gdp),
+    colour = "grey10", linetype = "dotted", linewidth = 0.45
+  ) +
+  geom_text(
+    data = income_medians,
+    aes(x = median_gdp, y = Inf, label = income),
+    inherit.aes = FALSE,
+    vjust = 1.4, size = 2.8, colour = "grey35"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(), legend.position = "bottom")
+
+```
+
+## 5. Random effects model
+
+The GAM pools observations across countries and years. Income-group indicators allow baseline happiness to differ by development level, but the model estimates a common GDP–happiness curve. That curve draws on both persistent differences in GDP across countries and changes in GDP within countries over time.  We then fit a multilevel model with country random intercepts and income-group-specific slopes on country-centered log GDP per capita. This lets us test whether the same percentage increase in GDP per capita is associated with a larger change in happiness in lower-income countries than in higher-income countries.
+
+Designate columns for the GAM and create variables for within-group variation
+```{r}
+re_gam_columns <- unique(c(
+  "happiness", "year", "gdp_per_capita", "iso3c", "income",
+  controls
+))
+
+re_gam_data <- combined_df %>%
+  select(all_of(re_gam_columns)) %>%
+  filter(
+    !is.na(iso3c), !is.na(income),
+    if_all(all_of(c("happiness", "year", "gdp_per_capita", controls)),
+           is.finite),
+    gdp_per_capita > 0
+  ) %>%
+  arrange(iso3c, year) %>%
+  group_by(iso3c) %>%
+  mutate(
+    income_group = first(as.character(income)),
+    log_gdp = log(gdp_per_capita),
+    gdp_mean = mean(log_gdp),
+    gdp_within = log_gdp - gdp_mean
+  ) %>%
+  ungroup() %>%
+  mutate(iso3c = factor(iso3c), income_group = factor(income_group))
+
+```
+
+Create formulae for the 
+```{r}
+
 ```
 
