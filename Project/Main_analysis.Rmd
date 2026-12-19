@@ -24,7 +24,8 @@ restore_libraries <- function(){
   library(magrittr)
   library(WDI)
   library(mgcv)
-  library(lme4)
+  library(ggplot2)
+  library(glmnet)
 }
 
 restore_libraries()
@@ -210,6 +211,19 @@ combined_df %<>% rename(happiness = `Self-reported life satisfaction`, year = Ye
 saveRDS(combined_df, "combined_dataset.R")
 ```
 
+Check to see if we have data for every year for every country
+```{r}
+years <- unique(combined_df$year)
+
+nrows_per_country <- combined_df %>% group_by(iso3c) %>%
+  summarise(n_obs = n()) %>% ungroup()
+
+missing_year_check <- nrows_per_country %>% mutate(missing_row = ifelse(n_obs< length(years), TRUE, FALSE)) %>% filter(missing_row)
+
+```
+
+We don't have data for every year in every country. `r nrow(missing_year_check)` countries don't have all years. This isn't a problem for Part 1, which pools all observations. However, for Part 2, we will drop countries with low numbers of observations as they provide insufficient within-country variation to estimate the within-country effect. 
+
 ### 3. Lasso analysis
 ```{r}
 # Separate the data
@@ -309,10 +323,15 @@ gam_all <- gam(
   method = "REML",
   select = TRUE
 )
+
+gam_gdp$outer.info[c("conv", "iter")]
+gam_all$outer.info[c("conv", "iter")]
 ```
 
 Plot the relationships 
 ```{r}
+# Create the a data frame to plot fitted values 
+
 gdp_grid <- gam_data[rep(1L, 200), , drop = FALSE]
 
 gdp_grid$log_gdp <- seq(
@@ -342,6 +361,7 @@ curves <- do.call(rbind, lapply(names(models), function(label) {
 
 colours <- c("GDP + year" = "#C46228", "GDP + year + controls" = "#147D78")
 
+# Calculate 2024 income medians for the graph 
 income_medians <- combined_df %>%
   filter(
     year == 2024,
@@ -352,6 +372,8 @@ income_medians <- combined_df %>%
   group_by(income) %>%
   summarise(median_gdp = median(gdp_per_capita), .groups = "drop")
 
+
+# Create the graph 
 ggplot(curves, aes(gdp, effect, colour = model, fill = model)) +
   geom_hline(yintercept = 0, colour = "black", linetype = "dashed") +
   geom_ribbon(
@@ -400,27 +422,148 @@ re_gam_columns <- unique(c(
 
 re_gam_data <- combined_df %>%
   select(all_of(re_gam_columns)) %>%
-  filter(
-    !is.na(iso3c), !is.na(income),
-    if_all(all_of(c("happiness", "year", "gdp_per_capita", controls)),
-           is.finite),
-    gdp_per_capita > 0
-  ) %>%
   arrange(iso3c, year) %>%
   group_by(iso3c) %>%
   mutate(
     income_group = first(as.character(income)),
     log_gdp = log(gdp_per_capita),
     gdp_mean = mean(log_gdp),
-    gdp_within = log_gdp - gdp_mean
+    gdp_deviation = log_gdp - gdp_mean
   ) %>%
   ungroup() %>%
   mutate(iso3c = factor(iso3c), income_group = factor(income_group))
 
 ```
 
-Create formulae for the 
+Drop countries with <5 yearly observations 
+```{r}
+less_than_5_years <- missing_year_check %>% filter(n_obs<5) %>% pull(iso3c)
+
+re_gam_data %<>% filter(!(iso3c %in% less_than_5_years))
+
+```
+
+
+Create formulae for the GAM and fit the model
+
+| Term | What gets penalised |
+|---|---|
+| `s(gdp_mean)` and `s(gdp_deviation)` | **Wiggliness.** A stronger penalty pulls the curve towards a straight line. The linear component is unpenalised by default. |
+| `s(gdp_deviation, income_group, bs = "fs")` | **The whole group-specific deviation**, including its level, slope, and curvature. A stronger penalty pulls the group’s curve towards the shared curve. |
+| `s(iso3c, bs = "re")` and the income-group random slopes | **The random coefficients themselves.** Country intercept deviations and income-group slope deviations are shrunk towards zero. |
+```{r}
+re_gam_formula <- reformulate(
+  c(
+    "factor(year)", # Year fixed effect
+    "s(gdp_mean, k=5)", # One shared between-country slope
+    "s(gdp_deviation, k = 5)", # One share effect of average log(GDP per capita)
+    "s(gdp_deviation, income_group, bs = 'fs', k = 5)", # Within-country effect per income group
+    "s(iso3c, bs = 're')", # Country-level random effect intercept
+    controls,
+    sprintf("s(%s, income_group, bs = 're')", controls) # Linear effect of controls varies across income groups. 
+  ),
+  response = "happiness"
+)
+
+re_gam <- gam(re_gam_formula, data = re_gam_data, method = "REML")
+
+re_gam$outer.info[c("conv", "iter")]
+
+```
+
+Plot the within-country relationship
 ```{r}
 
+re_curves <- bind_rows(lapply(
+  split(re_gam_data, re_gam_data$income_group),
+  function(group_data) {
+    ref <- group_data[1, , drop = FALSE]
+    ref$gdp_deviation <- 0
+
+    gdp_grid <- ref[rep(1L, 150), , drop = FALSE]
+    gdp_grid$gdp_deviation <- seq(
+      min(group_data$gdp_deviation),
+      max(group_data$gdp_deviation),
+      length.out = nrow(gdp_grid)
+    )
+
+    X <- predict(re_gam, newdata = gdp_grid, type = "lpmatrix")
+    X_ref <- predict(re_gam, newdata = ref, type = "lpmatrix")
+    D <- sweep(X, 2, X_ref[1, ], "-")
+
+    effect <- drop(D %*% coef(re_gam))
+    se <- sqrt(pmax(0, rowSums((D %*% vcov(re_gam)) * D)))
+
+    data.frame(
+      gdp_pct = 100 * expm1(gdp_grid$gdp_deviation),
+      effect = effect,
+      lower = effect - 1.96 * se,
+      upper = effect + 1.96 * se,
+      income_group = as.character(ref$income_group)
+    )
+  }
+))
+
+income_order <- c(
+  "Low income",
+  "Lower middle income",
+  "Upper middle income",
+  "High income"
+)
+
+ggplot(re_curves, aes(gdp_pct, effect, colour = income_group, fill = income_group)) +
+  geom_hline(yintercept = 0, colour = "grey70", linetype = "dashed") +
+  geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.12, colour = NA) +
+  geom_line(linewidth = 1) +
+  labs(
+    x = "GDP per capita relative to the country's sample mean level (%)",
+    y = "Difference in fitted happiness (points)",
+    colour = NULL, fill = NULL
+  ) +
+ scale_colour_discrete(breaks = income_order) +
+  scale_fill_discrete(breaks = income_order) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(), legend.position = "bottom")
+```
+
+Plot the between-country relationship (FOR THE APPENDIX AS NOT VERY INFORMATIVE)
+```{r}
+country_gdp <- unique(re_gam_data[c("iso3c", "gdp_mean")])
+
+between_grid <- re_gam_data[rep(1L, 200), , drop = FALSE]
+between_grid$gdp_mean <- seq(
+  min(country_gdp$gdp_mean), max(country_gdp$gdp_mean),
+  length.out = nrow(between_grid)
+)
+
+pred <- predict(
+  re_gam, newdata = between_grid, type = "terms",
+  terms = "s(gdp_mean)", se.fit = TRUE
+)
+
+between_curve <- data.frame(
+  gdp = exp(between_grid$gdp_mean),
+  effect = drop(pred$fit),
+  se = drop(pred$se.fit)
+)
+
+ggplot(between_curve, aes(gdp, effect)) +
+  geom_hline(yintercept = 0, colour = "grey70", linetype = "dashed") +
+  geom_ribbon(
+    aes(ymin = effect - 1.96 * se, ymax = effect + 1.96 * se),
+    fill = "#147D78", alpha = 0.18
+  ) +
+  geom_line(colour = "#147D78", linewidth = 1) +
+  geom_rug(
+    data = country_gdp, aes(x = exp(gdp_mean)),
+    inherit.aes = FALSE, sides = "b", alpha = 0.30
+  ) +
+  scale_x_log10(labels = scales::label_dollar()) +
+  labs(
+    x = "Usual real GDP per capita (PPP, log scale)",
+    y = "Between-country GDP contribution (happiness points)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank())
 ```
 
