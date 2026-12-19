@@ -11,12 +11,6 @@ rm(list = ls())
 ## Setup functions
 ```{r}
 
-set_current_wd <- function(){
-  setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
-}
-
-set_current_wd()
-
 restore_libraries <- function(){
   library(dplyr)
   library(readr)
@@ -232,7 +226,8 @@ y <- combined_df$happiness
 
 X <- combined_df %>%
   select(where(is.numeric)) %>%
-  select(-c(happiness)) %>%
+  select(-c(happiness, year)) %>%
+  mutate(gdp_per_capita = log(gdp_per_capita)) %>%
   as.matrix()
 
 ```
@@ -459,8 +454,8 @@ re_gam_formula <- reformulate(
     "s(gdp_deviation, k = 5)", # One share effect of average log(GDP per capita)
     "s(gdp_deviation, income_group, bs = 'fs', k = 5)", # Within-country effect per income group
     "s(iso3c, bs = 're')", # Country-level random effect intercept
-    controls,
-    sprintf("s(%s, income_group, bs = 're')", controls) # Linear effect of controls varies across income groups. 
+    controls
+    #sprintf("s(%s, income_group, bs = 're')", controls) # Linear effect of controls varies across income groups. 
   ),
   response = "happiness"
 )
@@ -565,5 +560,37 @@ ggplot(between_curve, aes(gdp, effect)) +
   ) +
   theme_minimal(base_size = 11) +
   theme(panel.grid.minor = element_blank())
+```
+
+```{r}
+summary(re_gam)
+gam.vcomp(re_gam)
+
+re_formula_shared <- reformulate(c("factor(year)", "s(gdp_mean, k = 5)", "s(gdp_deviation, k = 5)",
+  "s(iso3c, bs = 're')", controls),
+  response = "happiness")
+re_gam_shared <- gam(re_formula_shared, data = re_gam_data, method = "REML")
+AIC(re_gam, re_gam_shared)
+```
+
+```{r}
+# Exact slopes: happiness points per doubling of income
+lin_gdp <- gam(happiness ~ log_gdp + factor(year), data = gam_data, method = "REML")
+coef(lin_gdp)["log_gdp"] * log(2)
+confint.default(lin_gdp)["log_gdp", ] * log(2)
+lin_all <- gam(reformulate(c("log_gdp", "factor(year)", controls), response = "happiness"),
+               data = gam_data, method = "REML")
+coef(lin_all)["log_gdp"] * log(2)
+confint.default(lin_all)["log_gdp", ] * log(2)
+
+# Check 1: more flexible GDP curve (k = 10)
+gam_all_k10 <- gam(reformulate(c("s(log_gdp, k = 10)", "factor(year)", controls), response = "happiness"),
+                   data = gam_data, method = "REML", select = TRUE)
+summary(gam_all_k10)$edf
+
+# Check 2: compare smooth vs straight line with ML instead of REML
+gam_all_ml <- update(gam_all, method = "ML")
+lin_all_ml <- update(lin_all, method = "ML")
+AIC(gam_all_ml, lin_all_ml)
 ```
 
