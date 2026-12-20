@@ -9,20 +9,20 @@ rm(list = ls())
 ```
 
 ## Setup functions
-```{r}
+```{r setup, include=FALSE}
 
-restore_libraries <- function(){
-  library(dplyr)
-  library(readr)
-  library(knitr)
-  library(magrittr)
-  library(WDI)
-  library(mgcv)
-  library(ggplot2)
-  library(glmnet)
-}
+library(dplyr)
+library(readr)
+library(knitr)
+library(magrittr)
+library(WDI)
+library(mgcv)
+library(ggplot2)
+library(glmnet)
 
-restore_libraries()
+knitr::opts_knit$set(
+  root.dir = dirname(rstudioapi::getSourceEditorContext()$path)
+)
 ```
 
 
