@@ -403,7 +403,7 @@ ggplot(curves, aes(gdp, effect, colour = model, fill = model)) +
   scale_fill_manual(values = colours) +
   labs(
     x = "Real GDP per capita (PPP, log scale)",
-    y = "GDP contribution (happiness points)",
+    y = "GDP contribution\n(happiness points)",
     colour = NULL, fill = NULL
   ) +
   geom_vline(
@@ -413,9 +413,9 @@ ggplot(curves, aes(gdp, effect, colour = model, fill = model)) +
   ) +
   geom_text(
     data = income_medians,
-    aes(x = median_gdp, y = Inf, label = income),
+    aes(x = median_gdp, y = Inf, label = sub(" income", "", income)),
     inherit.aes = FALSE,
-    vjust = 1.4, size = 2.8, colour = "grey35"
+    vjust = 1.4, hjust = -0.05, size = 2.8, colour = "grey35"
   ) +
   theme_minimal(base_size = 11) +
   theme(panel.grid.minor = element_blank(), legend.position = "bottom")
@@ -530,7 +530,7 @@ ggplot(re_curves, aes(gdp_pct, effect, colour = income_group, fill = income_grou
   geom_line(linewidth = 1) +
   labs(
     x = "GDP per capita relative to the country's sample mean level (%)",
-    y = "Difference in fitted happiness (points)",
+    y = "Difference in fitted happiness\n(points)",
     colour = NULL, fill = NULL
   ) +
  scale_colour_discrete(breaks = income_order) +
@@ -574,7 +574,7 @@ ggplot(between_curve, aes(gdp, effect)) +
   scale_x_log10(labels = scales::label_dollar()) +
   labs(
     x = "Usual real GDP per capita (PPP, log scale)",
-    y = "Between-country GDP contribution (happiness points)"
+    y = "Between-country effect\n(happiness points)"
   ) +
   theme_minimal(base_size = 11) +
   theme(panel.grid.minor = element_blank())
@@ -592,6 +592,14 @@ re_formula_shared <- reformulate(c("factor(year)", "s(gdp_mean, k = 5)", "s(gdp_
   response = "happiness")
 re_gam_shared <- gam(re_formula_shared, data = re_gam_data, method = "REML")
 AIC(re_gam, re_gam_shared)
+
+AIC(re_gam, re_gam_shared)
+
+# Check: shared curve but separate baseline happiness for each income group
+re_formula_shared_int <- reformulate(c("factor(year)", "income_group", "s(gdp_mean, k = 5)", "s(gdp_deviation, k = 5)",
+  "s(iso3c, bs = 're')", controls), response = "happiness")
+re_gam_shared_int <- gam(re_formula_shared_int, data = re_gam_data, method = "REML")
+AIC(re_gam, re_gam_shared, re_gam_shared_int)
 ```
 ### 6. Exact slopes and robustness checks
 
