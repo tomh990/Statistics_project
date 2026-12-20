@@ -463,7 +463,7 @@ Create formulae for the GAM and fit the model
 |---|---|
 | `s(gdp_mean)` and `s(gdp_deviation)` | **Wiggliness.** A stronger penalty pulls the curve towards a straight line. The linear component is unpenalised by default. |
 | `s(gdp_deviation, income_group, bs = "fs")` | **The whole group-specific deviation**, including its level, slope, and curvature. A stronger penalty pulls the group’s curve towards the shared curve. |
-| `s(iso3c, bs = "re")` and the income-group random slopes | **The random coefficients themselves.** Country intercept deviations and income-group slope deviations are shrunk towards zero. |
+| `s(iso3c, bs = "re")` |  **The random intercepts themselves.** Country intercept deviations are shrunk towards zero. |
 ```{r}
 re_gam_formula <- reformulate(
   c(
@@ -473,7 +473,7 @@ re_gam_formula <- reformulate(
     "s(gdp_deviation, income_group, bs = 'fs', k = 5)", # Within-country effect per income group
     "s(iso3c, bs = 're')", # Country-level random effect intercept
     controls
-    #sprintf("s(%s, income_group, bs = 're')", controls) # Linear effect of controls varies across income groups. 
+    #sprintf("s(%s, income_group, bs = 're')", controls)     # Removed: 83 extra variances cannot be estimated reliably from only 4 income groups, and the model did not converge in reasonable time.
   ),
   response = "happiness"
 )
@@ -579,7 +579,10 @@ ggplot(between_curve, aes(gdp, effect)) +
   theme_minimal(base_size = 11) +
   theme(panel.grid.minor = element_blank())
 ```
+### 5.1 Model summaries and comparison
 
+
+Summary of the hierarchical model and its variance components (used for the intraclass correlation). We then refit the model with a single within-country curve shared by all income groups and compare the two models with AIC, to test whether the within-country effect of income differs between income groups.
 ```{r}
 summary(re_gam)
 gam.vcomp(re_gam)
@@ -590,7 +593,10 @@ re_formula_shared <- reformulate(c("factor(year)", "s(gdp_mean, k = 5)", "s(gdp_
 re_gam_shared <- gam(re_formula_shared, data = re_gam_data, method = "REML")
 AIC(re_gam, re_gam_shared)
 ```
+### 6. Exact slopes and robustness checks
 
+
+Straight-line versions of the GAMs give exact slopes for log GDP, expressed as happiness points per doubling of income with 95% intervals (with no controls, all 83 controls, and the 43 lasso-selected controls). We also check the robustness of the GAM results by refitting with a larger basis (k = 10) and by comparing the smooth and straight-line models with AIC after refitting both by maximum likelihood.
 ```{r}
 # Exact slopes: happiness points per doubling of income
 lin_gdp <- gam(happiness ~ log_gdp + factor(year), data = gam_data, method = "REML")
