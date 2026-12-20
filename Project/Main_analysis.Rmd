@@ -319,6 +319,21 @@ gam_all <- gam(
   select = TRUE
 )
 
+
+# 3. GDP smooth + year fixed effects + only the controls kept by the lasso (lambda.min)
+lasso_controls <- setdiff(selected, "gdp_per_capita")
+length(lasso_controls)
+
+gam_lasso <- gam(
+  reformulate(
+    c("s(log_gdp, k = 5)", "factor(year)", lasso_controls),
+    response = "happiness"
+  ),
+  data = gam_data,
+  method = "REML",
+  select = TRUE
+)
+summary(gam_lasso)
 gam_gdp$outer.info[c("conv", "iter")]
 gam_all$outer.info[c("conv", "iter")]
 ```
@@ -337,7 +352,8 @@ gdp_grid$log_gdp <- seq(
 
 models <- list(
   "GDP + year" = gam_gdp,
-  "GDP + year + controls" = gam_all
+  "GDP + year + all controls" = gam_all,
+  "GDP + year + lasso controls" = gam_lasso
 )
 
 curves <- do.call(rbind, lapply(names(models), function(label) {
@@ -354,7 +370,9 @@ curves <- do.call(rbind, lapply(names(models), function(label) {
   )
 }))
 
-colours <- c("GDP + year" = "#C46228", "GDP + year + controls" = "#147D78")
+colours <- c("GDP + year" = "#C46228",
+             "GDP + year + all controls" = "#147D78",
+             "GDP + year + lasso controls" = "#7B3294")
 
 # Calculate 2024 income medians for the graph 
 income_medians <- combined_df %>%
@@ -592,5 +610,13 @@ summary(gam_all_k10)$edf
 gam_all_ml <- update(gam_all, method = "ML")
 lin_all_ml <- update(lin_all, method = "ML")
 AIC(gam_all_ml, lin_all_ml)
+
+
+# Exact slope with only the lasso-selected controls
+lin_lasso <- gam(reformulate(c("log_gdp", "factor(year)", lasso_controls), response = "happiness"),
+                 data = gam_data, method = "REML")
+coef(lin_lasso)["log_gdp"] * log(2)
+confint.default(lin_lasso)["log_gdp", ] * log(2)
 ```
+
 
